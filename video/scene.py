@@ -418,6 +418,78 @@ class Canvas:
         a = np.exp(-d2 * 1.6) * alpha
         self._blend(box, a.astype(np.float32), color, "add")
 
+    # -- images -------------------------------------------------------------
+    def img_paste(self, pil, x, y, w, h, alpha=1.0, crop=None, mode="over",
+                  resample=None, mask=None, blur=0.0):
+        """Draw a PIL image into the frame with optional crop, mask and blur."""
+        if alpha <= 0 or w <= 1 or h <= 1:
+            return
+        from PIL import Image as _I
+        src = pil if crop is None else pil.crop(tuple(int(round(c)) for c in crop))
+        r = resample or _I.BICUBIC
+        small = src.resize((max(1, int(round(w))), max(1, int(round(h)))), r)
+        if blur > 0:
+            from PIL import ImageFilter
+            small = small.filter(ImageFilter.GaussianBlur(blur))
+        arr = np.asarray(small, np.float32) / 255.0
+        if mask is not None:
+            m = mask if isinstance(mask, np.ndarray) else mask(arr.shape[0], arr.shape[1])
+            if m.shape[:2] != arr.shape[:2]:
+                m = np.asarray(_I.fromarray((np.clip(m, 0, 1) * 255).astype(np.uint8)).resize(
+                    (arr.shape[1], arr.shape[0]), _I.NEAREST), np.float32) / 255.0
+            m = m[:, :, None] if m.ndim == 2 else m
+            self._put(arr, x, y, (alpha * m), mode)
+        else:
+            self._put(arr, x, y, alpha, mode)
+
+    def _put(self, arr, x, y, alpha, mode="over"):
+        h, w = arr.shape[:2]
+        x, y = int(round(x)), int(round(y))
+        x0, y0 = max(x, 0), max(y, 0)
+        x1, y1 = min(x + w, self.w), min(y + h, self.h)
+        if x1 <= x0 or y1 <= y0:
+            return
+        sub = arr[y0 - y:y1 - y, x0 - x:x1 - x]
+        a = alpha if isinstance(alpha, np.ndarray) else None
+        if a is not None:
+            a = a[y0 - y:y1 - y, x0 - x:x1 - x]
+            if a.ndim == 2:
+                a = a[:, :, None]
+        else:
+            a = float(alpha)
+        dst = self.rgb[y0:y1, x0:x1]
+        if mode == "add":
+            np.add(dst, sub * a, out=dst)
+        elif mode == "screen":
+            np.add(dst, sub * a * (1.0 - dst), out=dst)
+        elif mode == "multiply":
+            np.multiply(dst, 1.0 - (1.0 - sub) * a, out=dst)
+        else:
+            np.multiply(dst, 1.0 - a, out=dst)
+            np.add(dst, sub * a, out=dst)
+
+    def grade(self, shadow_tint=(0.03, 0.09, 0.10), high_tint=(1.03, 0.98, 0.90),
+              contrast=1.06, lift=0.004, saturation=1.02):
+        """Simple film grade: teal shadows, warm highlights, gentle S-curve."""
+        rgb = self.rgb
+        lum = rgb @ np.array([0.2126, 0.7152, 0.0722], np.float32)
+        l3 = lum[:, :, None]
+        # tint shadows and highlights
+        lo = np.asarray(shadow_tint, np.float32)[None, None, :]
+        hi = np.asarray(high_tint, np.float32)[None, None, :]
+        rgb *= (lo * (1.0 - l3) + hi * l3)
+        # saturation
+        if saturation != 1.0:
+            g = rgb.mean(axis=2, keepdims=True)
+            rgb *= 1.0
+            rgb += (rgb - g) * (saturation - 1.0)
+        # contrast S-curve around 0.42
+        rgb += lift
+        rgb -= 0.42
+        rgb *= contrast
+        rgb += 0.42
+        np.clip(rgb, 0.0, 1.6, out=rgb)
+
     # -- text ---------------------------------------------------------------
     def text(self, s, x, y, size, color, alpha=1.0, tracking=0.0, font=FONT_BOLD,
              align="left", baseline="center", mode="over", scale=1.0):

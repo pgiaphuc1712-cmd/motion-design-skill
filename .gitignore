@@ -3,3 +3,4 @@ research materials/
 .venv/
 tools/
 video/__pycache__/
+google_drive/
