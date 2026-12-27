@@ -1,2 +1,4 @@
 out/
 __pycache__/
+assets/regalia_cache.npz
+assets/Regalia.glb
