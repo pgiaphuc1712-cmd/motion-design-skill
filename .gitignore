@@ -1,2 +1,5 @@
 .DS_Store
 research materials/
+.venv/
+tools/
+video/__pycache__/

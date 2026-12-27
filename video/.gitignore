@@ -1,0 +1,16 @@
+out/stills/
+out/sheet*.png
+out/s[0-9]*.png
+out/strip_*.png
+out/f_*.png
+out/g_*.png
+out/check.png
+out/f_check.png
+out/g_check.png
+out/audio_check.png
+out/timeline.png
+out/test*.mp4
+out/*.wav
+out/q42.png
+out/motion.mp4
+out/poster.png

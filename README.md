@@ -82,6 +82,20 @@ Choreograph the entrance sequence for this dashboard — hero chart first, then 
 Review my animation code and suggest improvements based on motion design principles
 ```
 
+## Example output
+
+[`video/`](video/) contains **MOTION** — a 60-second motion graphic rendered
+entirely from code (numpy SDF rasteriser + procedurally synthesised score,
+no keyframe editor, no asset files) that demonstrates the principles in this
+skill chapter by chapter: anticipation, easing, rhythm, weight and form.
+
+[`video/motion.mp4`](video/motion.mp4) · 1920×1080 · 30 fps · 60 s
+
+```bash
+cd video && python3 -m venv .venv && .venv/bin/pip install numpy pillow imageio-ffmpeg \
+  && .venv/bin/python audio.py && .venv/bin/python render.py --video --out motion.mp4
+```
+
 ## Skill structure
 
 ```
