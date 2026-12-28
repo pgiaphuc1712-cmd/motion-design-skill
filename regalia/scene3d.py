@@ -72,10 +72,16 @@ class Scene:
         self.tmat = np.concatenate(
             [self.tmat, np.full(len(nf), -1, np.int16)])
 
-        # draw lists (after the floor is appended: it is fully opaque)
+        # draw lists: car shell, glass, and the floor (blended for reflections)
         alpha = np.where(self.tmat >= 0, d["mat_alpha"][np.maximum(self.tmat, 0)], 1.0)
-        self.opaque = np.where(alpha >= 0.985)[0]
-        self.transp = np.where(alpha < 0.985)[0]
+        car = np.ones(len(self.tris), bool)
+        car[self.floor_tris] = False
+        self.opaque = np.where(car & (alpha >= 0.985))[0]
+        self.transp = np.where(car & (alpha < 0.985))[0]
+        self.floor_idx = np.asarray(self.floor_tris, np.int64)
+        # mirrored copy for the floor reflection: swap two corners (mirror flips winding)
+        self.tris_m = self.tris.copy()
+        self.tris_m[:, [1, 2]] = self.tris_m[:, [2, 1]]
 
         self.nv = len(self.verts)
         self.fix_winding()
@@ -145,6 +151,7 @@ class Renderer:
         self.W, self.H = W, H
         self.sensor = sensor
         self.bh = int(math.ceil(H / R.NB))
+        self.min_area = 0.0
         self.img = np.zeros((R.NB, self.bh, W, 3), np.float32)
         self.zbuf = np.zeros((R.NB, self.bh, W), np.float32)
 
@@ -172,18 +179,36 @@ class Renderer:
         self.amb_bot = np.array([0.030, 0.038, 0.042], np.float32)
         self.spec_gain = 0.55
         soft = np.array([
-            [0.22, 1.00, 0.42, 2.6, 2.6],      # big overhead strip
-            [-0.95, 0.22, 0.18, 2.2, 1.9],     # cool side strip
-            [0.35, 0.16, -0.92, 1.8, 1.4],     # rear kicker
-            [0.05, -0.9, 0.30, 1.2, 0.30],     # floor bounce
+            [0.22, 1.00, 0.42, 2.6, 2.5, 2.45, 2.35, 70.0],   # overhead strip
+            [-0.95, 0.22, 0.18, 2.2, 1.35, 1.75, 2.10, 26.0],  # cool side strip
+            [0.35, 0.16, -0.92, 1.8, 2.00, 1.45, 0.85, 44.0],  # warm kicker
+            [0.05, -0.9, 0.30, 1.2, 0.30, 0.30, 0.30, 6.0],    # floor bounce
+            [0.90, 0.32, 0.26, 1.3, 1.70, 1.55, 1.35, 22.0],   # front-right strip
         ], np.float32)
         soft[:, :3] /= np.linalg.norm(soft[:, :3], axis=1, keepdims=True)
         self.soft = soft
         self.env_str = 0.85
         self.amb = 1.05
 
-        self.bg = np.array([0.010, 0.014, 0.017], np.float32)
+        # background: [top rgb, horizon rgb, horizon row, falloff]
+        self.bg = np.array([0.0075, 0.0110, 0.0135,
+                            0.0230, 0.0270, 0.0310,
+                            self.H * 0.52, self.H * 0.42], np.float32)
         self.fcol = np.array([0.075, 0.082, 0.090], np.float32)
+
+    def _bg_for(self, cpos, f, u, fpx):
+        """Put the horizon glow where a real lens would place it."""
+        d = np.array([f[0], 0.0, f[2]], np.float32)
+        nl = np.sqrt(d[0] * d[0] + d[2] * d[2])
+        if nl < 1e-5:
+            return
+        d /= nl
+        dfw = float(d @ f)
+        if dfw < 1e-4:
+            return
+        sy = self.H * 0.5 - fpx * float(d @ u) / dfw
+        self.bg[6] = np.clip(sy, -self.H * 2.0, self.H * 3.0)
+        self.bg[7] = self.H * 0.30
 
     def project(self, v, pos, f, r, u, focal):
         d = v - pos
@@ -200,96 +225,140 @@ class Renderer:
         return sp, Z, fpx
 
     def render(self, scene, pos, target, focal=50.0, state=None, floor=None,
-               exposure=1.0, lights=True):
+               refl=0.5, soft=None, gain=1.0):
+        """Four passes: mirrored shell, floor blended over it, shell, glass."""
         t0 = time.time()
         rot = scene.part_transforms(state or {})
         v, n = scene.deform(rot)
         cpos, f, r, u = camera_basis(pos, target)
-        sp, Z, fpx = self.project(v, cpos, f, r, u, focal)
+        W, H = self.W, self.H
 
-        # view-space normals
         vn = np.empty_like(n)
         vn[:, 0] = n @ r
         vn[:, 1] = n @ u
         vn[:, 2] = -(n @ f)
+        sp, Z, fpx = self.project(v, cpos, f, r, u, focal)
 
-        tri = scene.tris
-        z0, z1, z2 = Z[tri[:, 0]], Z[tri[:, 1]], Z[tri[:, 2]]
-        near = 0.12
-        visible = (z0 > near) & (z1 > near) & (z2 > near)
+        # mirrored shell: flip world y, project again
+        vm = v.copy()
+        vm[:, 1] = -vm[:, 1]
+        spm, Zm, _ = self.project(vm, cpos, f, r, u, focal)
+        nm = n.copy()
+        nm[:, 1] = -nm[:, 1]
+        vnm = np.empty_like(nm)
+        vnm[:, 0] = nm @ r
+        vnm[:, 1] = nm @ u
+        vnm[:, 2] = -(nm @ f)
+        del vm, nm
 
-        # screen-space winding decides facing
-        ax, ay = sp[tri[:, 0], 0], sp[tri[:, 0], 1]
-        bx, by = sp[tri[:, 1], 0], sp[tri[:, 1], 1]
-        cx_, cy_ = sp[tri[:, 2], 0], sp[tri[:, 2], 1]
-        area = (bx - ax) * (cy_ - ay) - (cx_ - ax) * (by - ay)
-        front = area < 0.0   # counter-clockwise in world space
-        outside = (np.maximum(ax, np.maximum(bx, cx_)) < 0) | \
-                  (np.minimum(ax, np.minimum(bx, cx_)) > self.W) | \
-                  (np.maximum(ay, np.maximum(by, cy_)) < 0) | \
-                  (np.minimum(ay, np.minimum(by, cy_)) > self.H)
-
-        opaque = scene.opaque
-        transp = scene.transp
-        vis_o = opaque[(visible[opaque]) & front[opaque] & (~outside[opaque])]
-        vis_t = transp[(visible[transp]) & (~outside[transp])]
-
-        ov = sp[tri[vis_o]]
-        ymin = ov[:, :, 1].min(axis=1)
-        ymax = ov[:, :, 1].max(axis=1)
-        band_idx, band_off = self._bin(vis_o, ymin, ymax)
-        if len(vis_t):
-            tv = sp[tri[vis_t]]
-            ymin_t = tv[:, :, 1].min(axis=1)
-            ymax_t = tv[:, :, 1].max(axis=1)
-        else:
-            ymin_t = ymax_t = np.zeros(0, np.float32)
-        band_idx_t, band_off_t = self._bin(vis_t, ymin_t, ymax_t)
+        use_m = refl > 0.0
+        order = []
+        if use_m:
+            order.append((scene.opaque, spm, Zm, scene.tris_m, vnm, 0.55, 0.0))
+        order.append((scene.floor_idx, sp, Z, scene.tris, vn, gain, refl))
+        order.append((scene.opaque, sp, Z, scene.tris, vn, gain, 0.0))
+        lists = [(self._prep(spp, Zp, tri, idx), spp, vnn, tri, gn, rf)
+                 for idx, spp, Zp, tri, vnn, gn, rf in order]
+        tlist = self._prep(sp, Z, scene.tris, scene.transp, cull=False)
 
         fl = floor or {}
         stripe = np.float32(fl.get("stripe", 0.0))
         shadow = np.float32(fl.get("shadow", 0.85))
         radius = np.float32(fl.get("radius", 9.0))
         phase = np.float32(fl.get("phase", 0.0))
-
-        # view->world rotation for the environment term
         m2w = np.stack([r, u, -f]).astype(np.float32)
+        sft = self.soft if soft is None else np.asarray(soft, np.float32)
 
-        lc = self.lc if lights else self.lc * 0.0
-        R.raster(self.H, self.W, self.bh, sp, tri, band_idx, band_off, vn,
-                 scene.tmat, scene.material,
-                 self.ld, lc, self.sky_top, self.sky_bot, self.soft,
-                 np.float32(self.env_str), np.float32(self.amb), m2w,
-                 self.img, self.zbuf, self.bg, fpx,
-                 np.float32(self.W * 0.5), np.float32(self.H * 0.5),
-                 self.fcol, stripe, shadow, radius, phase,
-                 self.amb_top, self.amb_bot, np.float32(self.spec_gain))
+        bx = (np.float32(self.W * 0.5), np.float32(self.H * 0.5))
+        self._bg_for(cpos, f, u, fpx)
+        # mirrored shell, then the floor blended over it, then the shell
+        for i, ((band_idx, band_off), spp, vnn, tri, gn, rf) in enumerate(lists):
+            if use_m and i == 1:
+                self.smear()
+            R.raster(self.H, self.W, self.bh, spp, tri, band_idx, band_off, vnn,
+                     scene.tmat, scene.material, self.ld, self.lc, self.sky_top,
+                     self.sky_bot, sft, np.float32(self.env_str), np.float32(self.amb),
+                     m2w, self.img, self.zbuf, self.bg, fpx, bx[0], bx[1],
+                     self.fcol, stripe, shadow, radius, phase,
+                     self.amb_top, self.amb_bot, np.float32(self.spec_gain),
+                     1 if i == 0 else 0,
+                     np.float32(gn), np.float32(rf))
 
-        if len(vis_t):
-            R.raster_alpha(self.H, self.W, self.bh, sp, tri, band_idx_t,
-                           band_off_t, vn, scene.tmat, scene.material, self.ld, lc, self.sky_top, self.sky_bot,
-                           self.soft, np.float32(self.env_str), np.float32(self.amb),
-                           m2w, self.img, self.zbuf, fpx,
-                           np.float32(self.W * 0.5), np.float32(self.H * 0.5),
+        if len(tlist[0]):
+            R.raster_alpha(self.H, self.W, self.bh, sp, scene.tris, tlist[0],
+                           tlist[1], vn, scene.tmat, scene.material, self.ld,
+                           self.lc, self.sky_top, self.sky_bot, sft,
+                           np.float32(self.env_str), np.float32(self.amb), m2w,
+                           self.img, self.zbuf, fpx, bx[0], bx[1],
                            self.amb_top, self.amb_bot, np.float32(self.spec_gain))
 
-        out = self.img.reshape(R.NB * self.bh, self.W, 3)[:self.H]
-        return out, time.time() - t0
+        flat = self.img.reshape(R.NB * self.bh, W, 3)[:H]
+        depth = self.zbuf.reshape(R.NB * self.bh, W)[:H]
+        return flat, depth, time.time() - t0
+
+    def smear(self, rv=3, rh=1):
+        """Blur the mirror buffer: a polished floor softens what it shows."""
+        W = self.W
+        buf = self.img.reshape(R.NB * self.bh, W, 3)
+        a = buf
+        # vertical running sum
+        n = a.shape[0]
+        pad = np.concatenate([a[:1]] * rv + [a] + [a[-1:]] * rv, axis=0)
+        cs = np.cumsum(pad, axis=0, dtype=np.float32)
+        cs = np.concatenate([cs[:1] * 0.0, cs], axis=0)
+        k = 2 * rv + 1
+        v = (cs[k:k + n] - cs[0:n]) * (1.0 / k)
+        buf[...] = v
+
+    def _prep(self, sp, Z, tri, idx, cull=True):
+        """Cull, project-clip and bin one draw list into the band order."""
+        if len(idx) == 0:
+            return np.zeros(0, np.int64), np.zeros(R.NB + 1, np.int64)
+        t = tri[idx]
+        z = Z[t]
+        ok = (z[:, 0] > 0.12) & (z[:, 1] > 0.12) & (z[:, 2] > 0.12)
+        sel = idx[ok]
+        if len(sel) == 0:
+            return np.zeros(0, np.int64), np.zeros(R.NB + 1, np.int64)
+        t = tri[sel]
+        p = sp[t]
+        x = p[:, :, 0]
+        y = p[:, :, 1]
+        if cull:
+            ax, bx_, cx_ = x[:, 0], x[:, 1], x[:, 2]
+            ay, by, cy_ = y[:, 0], y[:, 1], y[:, 2]
+            area = (bx_ - ax) * (cy_ - ay) - (cx_ - ax) * (by - ay)
+            keep = area < -self.min_area
+        else:
+            keep = np.ones(len(sel), bool)
+        outside = (x.max(axis=1) < 0) | (x.min(axis=1) > self.W) | \
+                  (y.max(axis=1) < 0) | (y.min(axis=1) > self.H)
+        keep &= ~outside
+        sel = sel[keep]
+        if len(sel) == 0:
+            return np.zeros(0, np.int64), np.zeros(R.NB + 1, np.int64)
+        p = p[keep]
+        yv = p[:, :, 1]
+        return self._bin(sel, yv.min(axis=1), yv.max(axis=1))
 
     def _bin(self, idx, ymin, ymax):
         bh = self.bh
-        counts = np.zeros(R.NB + 1, np.int64)
-        lists = []
-        for b in range(R.NB):
-            y0 = b * bh
-            y1 = min(self.H, y0 + bh)
-            sel = (ymax > y0) & (ymin < y1)
-            sub = idx[sel]
-            lists.append(sub)
-            counts[b + 1] = counts[b] + len(sub)
-        if not lists:
-            return np.zeros(0, np.int64), counts
-        return np.concatenate(lists) if len(lists) else np.zeros(0, np.int64), counts
+        NB = R.NB
+        n = len(idx)
+        if n == 0:
+            return np.zeros(0, np.int64), np.zeros(NB + 1, np.int64)
+        b0 = np.clip((ymin / bh).astype(np.int64), 0, NB - 1)
+        b1 = np.clip((ymax / bh).astype(np.int64), 0, NB - 1)
+        cnt = b1 - b0 + 1
+        tot = int(cnt.sum())
+        src = np.repeat(np.arange(n), cnt)
+        offs = (np.arange(tot) - np.repeat(np.cumsum(cnt) - cnt, cnt) + b0[src])
+        order = np.argsort(offs, kind="stable")
+        band_idx = np.ascontiguousarray(idx[src[order]])
+        counts = np.bincount(offs, minlength=NB)
+        band_off = np.zeros(NB + 1, np.int64)
+        band_off[1:] = np.cumsum(counts)
+        return band_idx, band_off
 
 
 def tonemap(img, exposure=1.0, white=1.1):

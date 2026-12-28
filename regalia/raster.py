@@ -49,15 +49,11 @@ def _env_spec(rx, ry, rz, sky_top, sky_bot, soft):
     for i in range(soft.shape[0]):
         d = rx * soft[i, 0] + ry * soft[i, 1] + rz * soft[i, 2]
         if d > 0.0:
-            p = d * d * d
-            p = p * p * p * p          # d^12
-            p = p * p                  # d^24
-            p = p * p                  # d^48: crisp strip highlight
+            p = d ** soft[i, 7]
             w = soft[i, 3]
-            col = soft[i, 4]
-            r += p * w * col
-            g += p * w * col
-            b += p * w * col
+            r += p * w * soft[i, 4]
+            g += p * w * soft[i, 5]
+            b += p * w * soft[i, 6]
     return r, g, b
 
 
@@ -152,10 +148,14 @@ def _shade(nx, ny, nz, vx, vy, vz, alb, metal, rough, emi, cc,
 def _floor_shade(wx, wy, wz, fcol, stripe, shadow, radius, line_phase):
     r = np.sqrt(wx * wx + wz * wz)
     fall = 1.0 / (1.0 + (r / radius) * (r / radius) * 0.6)
-    ex = wx / 2.4
-    ez = wz / 1.2
+    ex = wx / 2.9
+    ez = wz / 1.45
     e = ex * ex + ez * ez
-    sh = 1.0 - shadow * np.exp(-e * 1.5) * 0.95
+    # tight contact shadow under the sills, plus a wide soft pool
+    sh = 1.0 - shadow * np.exp(-e * 2.1) * 0.92
+    gx = wx / 5.2
+    gz = wz / 3.0
+    sh *= 1.0 - 0.34 * np.exp(-(gx * gx + gz * gz) * 1.1)
     g = fall * sh
     cr = fcol[0] * g
     cg = fcol[1] * g
@@ -174,18 +174,27 @@ def _floor_shade(wx, wy, wz, fcol, stripe, shadow, radius, line_phase):
 @njit(parallel=True, fastmath=True)
 def raster(H, W, bh, sp, tri, band_idx, band_off, vn, tm, material, ld, lc, sky_top,
            sky_bot, soft, env_str, amb, m2w, img, zbuf, bg, fpx, cx, cy,
-           fcol, stripe, shadow, radius, line_phase, amb_top, amb_bot, spec_gain):
+           fcol, stripe, shadow, radius, line_phase, amb_top, amb_bot, spec_gain,
+           clear, gain, refl):
     """Opaque pass over 16 bands. sp = (V,6): screen x, y, depth, world x, y, z."""
 
-    for b in prange(NB):
-        y0 = b * bh
-        y1 = min(H, y0 + bh)
-        for yy in range(y0, y1):
-            for x in range(W):
-                zbuf[b, yy - y0, x] = 1e30
-                img[b, yy - y0, x, 0] = bg[0]
-                img[b, yy - y0, x, 1] = bg[1]
-                img[b, yy - y0, x, 2] = bg[2]
+    if clear == 1:
+        rows = np.arange(H, dtype=np.float64)
+        dd = (rows - bg[6]) / bg[7]
+        kk = np.exp(-dd * dd)
+        cr = bg[0] + (bg[3] - bg[0]) * kk
+        cg = bg[1] + (bg[4] - bg[1]) * kk
+        cb = bg[2] + (bg[5] - bg[2]) * kk
+        for b in prange(NB):
+            y0 = b * bh
+            y1 = min(H, y0 + bh)
+            n = y1 - y0
+            for x in range(1):
+                zbuf[b, :n, :] = 1e30
+            for yy in range(n):
+                img[b, yy, :, 0] = cr[y0 + yy]
+                img[b, yy, :, 1] = cg[y0 + yy]
+                img[b, yy, :, 2] = cb[y0 + yy]
 
     for b in prange(NB):
         y0 = b * bh
@@ -257,6 +266,16 @@ def raster(H, W, bh, sp, tri, band_idx, band_off, vn, tm, material, ld, lc, sky_
                         wz = l0 * sp[i0, 5] + l1 * sp[i1, 5] + l2 * sp[i2, 5]
                         cr, cg, cb = _floor_shade(wx, wy, wz, fcol, stripe, shadow,
                                                   radius, line_phase)
+                        if refl > 0.0:
+                            # blend the mirror pass already in the buffer
+                            rr = refl * np.exp(-(wx * wx + wz * wz) * 0.030)
+                            rr *= 1.0 - 0.82 * np.exp(-((wx / 2.9) ** 2 + (wz / 1.45) ** 2) * 1.4)
+                            ir = img[b, py - y0, px, 0]
+                            ig = img[b, py - y0, px, 1]
+                            ib = img[b, py - y0, px, 2]
+                            cr = cr * (1.0 - rr) + ir * rr
+                            cg = cg * (1.0 - rr) + ig * rr
+                            cb = cb * (1.0 - rr) + ib * rr
                         img[b, py - y0, px, 0] = cr
                         img[b, py - y0, px, 1] = cg
                         img[b, py - y0, px, 2] = cb
@@ -296,9 +315,9 @@ def raster(H, W, bh, sp, tri, band_idx, band_off, vn, tm, material, ld, lc, sky_
                                         material[m, 8], ld, lc, sky_top, sky_bot,
                                         soft, env_str, amb, m2w, amb_top, amb_bot,
                                         spec_gain)
-                    img[b, py - y0, px, 0] = cr
-                    img[b, py - y0, px, 1] = cg
-                    img[b, py - y0, px, 2] = cb
+                    img[b, py - y0, px, 0] = cr * gain
+                    img[b, py - y0, px, 1] = cg * gain
+                    img[b, py - y0, px, 2] = cb * gain
 
 
 @njit(parallel=True, fastmath=True)
