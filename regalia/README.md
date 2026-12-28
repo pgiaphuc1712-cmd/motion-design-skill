@@ -101,3 +101,55 @@ on the card.
 
 `out/still_*.png` are single-frame checks; `out/sheet_v3*.png` are contact sheets
 from the shot list. `poster.png` is grab 22.9 s — the tail-light macro.
+
+---
+
+# The in-world film — `regalia_tour.mp4`
+
+The studio cut above showed the car standing still in a lit room. This one runs
+it through the **Regalia Grand Tour** map — the 7.7 km coastal track from the
+`regalia_grand_tour.html` web build, decoded straight out of that file.
+
+30.00 s · 720 frames · 24 fps · 2.39:1 in 1920×1080 · h264 CRF 18 + AAC 224k.
+
+## Shot list
+
+| time | shot | car at | lens |
+| --- | --- | --- | --- |
+| 0.0–4.2 | aerial over the coast town, drifting down and in | s = 1000 m | 36 mm |
+| 4.2–8.6 | side tracking car, closing | s = 1075 m | 52 mm |
+| 8.6–12.2 | front wheel macro, shallow, on the tarmac | s = 1120 m | 88 mm |
+| 12.2–16.8 | long-lens front quarter, car closing on us | s = 1160 m | 62 mm |
+| 16.8–21.4 | low front quarter, filling the frame | s = 1252 m | 80 mm |
+| 21.4–26.0 | crane down the viaduct alongside the car | s = 2190 m | 42 mm |
+| 26.0–30.0 | chase, easing back and up away from the car | s = 2380 m | 46 mm |
+
+## How the map gets in
+
+1. `tools/tour/bake.mjs` runs the page's own meshopt decoder over the
+   `__ASSETS` payload and dumps every mesh, the texture tiles, the track spline
+   and the chunk grid: 311 meshes, 1.10 M vertices, 952 k triangles.
+2. `world.py` samples the 12 texture sets per vertex (slope, height and kind
+   pick rock, scrub, sand, asphalt, plaster, roof), bakes fogged albedo and the
+   3853-sample centre line into `assets/world_cache.npz`.
+3. `tour.py` slices that world by view frustum and distance per frame, moves a
+   14 km sea plane around the camera, and renders the car on top of it with the
+   same numba rasteriser as the studio film.
+
+## What changed in the renderer
+
+* `raster()` / `scene3d.py` take a per-vertex albedo buffer, a fog colour and a
+  density, so a scene with 650 k visible triangles can carry a 2.4 km haze.
+* The sky is a smoothstepped gradient between horizon and zenith rather than a
+  gaussian, and the ground fogs toward the same colour, so the horizon line
+  disappears instead of stepping.
+* A soft screen-space ellipse under the tyres is multiplied into the world pass
+  before the car is drawn — without it the car floats.
+* Everything else — the 180° shutter, the lens character, the grade — is the
+  same rig as `film3d.py`.
+
+`grade_tour.py` lays the print grade over the rendered frames (split tone,
+S-curve, saturation), and `score_tour.py` writes the 30.4 s score: a road bed
+under the whole cut, a whoosh and a tyre hiss on each move, a Dm(add9) on the
+first hero frame, B♭ on the long lens, F under the viaduct, and a D chord with a
+bell as the car leaves.

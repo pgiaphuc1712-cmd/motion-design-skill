@@ -152,6 +152,10 @@ class Renderer:
         self.sensor = sensor
         self.bh = int(math.ceil(H / R.NB))
         self.min_area = 0.0
+        self.vcol = np.zeros((1, 3), np.float32)
+        self.vc_mat = -1
+        self.fogc = np.zeros(3, np.float32)
+        self.fogd = np.float32(0.0)
         self.img = np.zeros((R.NB, self.bh, W, 3), np.float32)
         self.zbuf = np.zeros((R.NB, self.bh, W), np.float32)
 
@@ -282,7 +286,9 @@ class Renderer:
                      self.fcol, stripe, shadow, radius, phase,
                      self.amb_top, self.amb_bot, np.float32(self.spec_gain),
                      1 if i == 0 else 0,
-                     np.float32(gn), np.float32(rf))
+                     np.float32(gn), np.float32(rf),
+                     self.vcol, self.fogc, np.float32(self.fogd),
+                     np.int64(self.vc_mat))
 
         if len(tlist[0]):
             R.raster_alpha(self.H, self.W, self.bh, sp, scene.tris, tlist[0],

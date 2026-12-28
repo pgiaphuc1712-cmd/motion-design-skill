@@ -175,13 +175,16 @@ def _floor_shade(wx, wy, wz, fcol, stripe, shadow, radius, line_phase):
 def raster(H, W, bh, sp, tri, band_idx, band_off, vn, tm, material, ld, lc, sky_top,
            sky_bot, soft, env_str, amb, m2w, img, zbuf, bg, fpx, cx, cy,
            fcol, stripe, shadow, radius, line_phase, amb_top, amb_bot, spec_gain,
-           clear, gain, refl):
+           clear, gain, refl, vcol, fogc, fogd, vc_mat):
     """Opaque pass over 16 bands. sp = (V,6): screen x, y, depth, world x, y, z."""
 
     if clear == 1:
         rows = np.arange(H, dtype=np.float64)
         dd = (rows - bg[6]) / bg[7]
-        kk = np.exp(-dd * dd)
+        kk = 1.0 - dd
+        kk = np.where(kk < 0.0, 0.0, kk)
+        kk = np.where(kk > 1.0, 1.0, kk)
+        kk = kk * kk * (3.0 - 2.0 * kk)
         cr = bg[0] + (bg[3] - bg[0]) * kk
         cg = bg[1] + (bg[4] - bg[1]) * kk
         cb = bg[2] + (bg[5] - bg[2]) * kk
@@ -309,12 +312,28 @@ def raster(H, W, bh, sp, tri, band_idx, band_off, vn, tm, material, ld, lc, sky_
                         nx = -nx
                         ny = -ny
                         nz = -nz
+                    if m == vc_mat:
+                        alb = np.empty(3, np.float32)
+                        alb[0] = p0 * vcol[i0, 0] + p1 * vcol[i1, 0] + p2 * vcol[i2, 0]
+                        alb[1] = p0 * vcol[i0, 1] + p1 * vcol[i1, 1] + p2 * vcol[i2, 1]
+                        alb[2] = p0 * vcol[i0, 2] + p1 * vcol[i1, 2] + p2 * vcol[i2, 2]
+                    else:
+                        alb = np.empty(3, np.float32)
+                        alb[0] = material[m, 0]
+                        alb[1] = material[m, 1]
+                        alb[2] = material[m, 2]
                     cr, cg, cb = _shade(nx, ny, nz, vx, vy, vz,
-                                        material[m, 0:3], material[m, 3],
+                                        alb, material[m, 3],
                                         material[m, 4], material[m, 5:8],
                                         material[m, 8], ld, lc, sky_top, sky_bot,
                                         soft, env_str, amb, m2w, amb_top, amb_bot,
                                         spec_gain)
+                    if fogd > 0.0:
+                        fd = z * fogd
+                        f = 1.0 - np.exp(-fd * fd * 1.15)
+                        cr = cr * (1.0 - f) + fogc[0] * f
+                        cg = cg * (1.0 - f) + fogc[1] * f
+                        cb = cb * (1.0 - f) + fogc[2] * f
                     img[b, py - y0, px, 0] = cr * gain
                     img[b, py - y0, px, 1] = cg * gain
                     img[b, py - y0, px, 2] = cb * gain
